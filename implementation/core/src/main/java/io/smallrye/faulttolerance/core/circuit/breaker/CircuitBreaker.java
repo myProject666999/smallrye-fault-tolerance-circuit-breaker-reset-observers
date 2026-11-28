@@ -4,8 +4,11 @@ import static io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerLogg
 import static io.smallrye.faulttolerance.core.util.Preconditions.check;
 import static io.smallrye.faulttolerance.core.util.Preconditions.checkNotNull;
 
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import org.eclipse.microprofile.faulttolerance.exceptions.CircuitBreakerOpenException;
 
@@ -16,6 +19,7 @@ import io.smallrye.faulttolerance.core.Future;
 import io.smallrye.faulttolerance.core.stopwatch.RunningStopwatch;
 import io.smallrye.faulttolerance.core.stopwatch.Stopwatch;
 import io.smallrye.faulttolerance.core.timer.Timer;
+import io.smallrye.faulttolerance.core.util.Callbacks;
 import io.smallrye.faulttolerance.core.util.ExceptionDecision;
 
 public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
@@ -35,6 +39,18 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
     private final Timer timer;
 
     private final AtomicReference<State> state;
+
+    // observers that are notified of _all_ state transitions, independently of any invocation;
+    // this is how `CircuitBreakerMaintenance`, the `onStateChange` callbacks and `MetricsCollector`
+    // learn about state transitions, including those caused by `reset()` (which happens
+    // outside of any guarded invocation, so there's no `FaultToleranceContext` to fire events to)
+    private final List<Consumer<CircuitBreakerEvents.StateTransition>> stateObservers = new CopyOnWriteArrayList<>();
+
+    // serializes state changes and observer notifications, so that observers always
+    // observe state transitions in the order in which they actually happened
+    // (e.g. a `reset()` that interleaves with an invocation moving the circuit breaker
+    // to open must not result in observers seeing the transitions out of order)
+    private final Object stateChangeLock = new Object();
 
     public CircuitBreaker(FaultToleranceStrategy<V> delegate, String description, ExceptionDecision exceptionDecision,
             long delayInMillis, int requestVolumeThreshold, double failureRatio, int successThreshold,
@@ -177,7 +193,13 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
 
     void toClosed(FaultToleranceContext<V> ctx, State state) {
         State newState = State.closed(rollingWindowSize, failureThreshold);
-        boolean moved = this.state.compareAndSet(state, newState);
+        boolean moved;
+        synchronized (stateChangeLock) {
+            moved = this.state.compareAndSet(state, newState);
+            if (moved) {
+                notifyStateObservers(CircuitBreakerEvents.StateTransition.TO_CLOSED);
+            }
+        }
 
         if (moved) {
             ctx.fireEvent(CircuitBreakerEvents.StateTransition.TO_CLOSED);
@@ -186,7 +208,13 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
 
     void toOpen(FaultToleranceContext<V> ctx, State state) {
         State newState = State.open(stopwatch);
-        boolean moved = this.state.compareAndSet(state, newState);
+        boolean moved;
+        synchronized (stateChangeLock) {
+            moved = this.state.compareAndSet(state, newState);
+            if (moved) {
+                notifyStateObservers(CircuitBreakerEvents.StateTransition.TO_OPEN);
+            }
+        }
 
         if (moved) {
             ctx.fireEvent(CircuitBreakerEvents.StateTransition.TO_OPEN);
@@ -205,6 +233,11 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
             // 3. this asynchronous state transition fires the event to an _old_ `InvocationContext`,
             //    so if there's an event handler registered _after_ this circuit breaker invocation,
             //    it will _not_ be called (I don't think that's a problem, frankly)
+            // 4. if the circuit breaker is `reset()` before the timer task runs, the CAS in
+            //    `toHalfOpen` fails (the state is no longer the `newState` captured here)
+            //    and no event is fired; the timer task is deliberately _not_ cancelled on reset,
+            //    because the circuit breaker doesn't keep a reference to it and the stale task
+            //    is harmless
             timer.schedule(delayInMillis, () -> {
                 LOG.trace("Delay elapsed asynchronously, circuit breaker moving to half-open");
                 toHalfOpen(ctx, newState);
@@ -214,10 +247,33 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
 
     void toHalfOpen(FaultToleranceContext<V> ctx, State state) {
         State newState = State.halfOpen();
-        boolean moved = this.state.compareAndSet(state, newState);
+        boolean moved;
+        synchronized (stateChangeLock) {
+            moved = this.state.compareAndSet(state, newState);
+            if (moved) {
+                notifyStateObservers(CircuitBreakerEvents.StateTransition.TO_HALF_OPEN);
+            }
+        }
 
         if (moved) {
             ctx.fireEvent(CircuitBreakerEvents.StateTransition.TO_HALF_OPEN);
+        }
+    }
+
+    /**
+     * Registers an observer that is notified of all state transitions of this circuit breaker,
+     * including transitions caused by {@link #reset()}, independently of any guarded invocation.
+     * Exceptions thrown by the observer are swallowed, so one misbehaving observer doesn't
+     * affect other observers or the circuit breaker itself.
+     */
+    public void registerStateObserver(Consumer<CircuitBreakerEvents.StateTransition> observer) {
+        stateObservers.add(Callbacks.wrap(checkNotNull(observer, "State observer must be set")));
+    }
+
+    // must be called under `stateChangeLock`
+    private void notifyStateObservers(CircuitBreakerEvents.StateTransition event) {
+        for (Consumer<CircuitBreakerEvents.StateTransition> observer : stateObservers) {
+            observer.accept(event);
         }
     }
 
@@ -260,6 +316,15 @@ public class CircuitBreaker<V> implements FaultToleranceStrategy<V> {
 
     public void reset() {
         State newState = State.closed(rollingWindowSize, failureThreshold);
-        this.state.set(newState);
+        synchronized (stateChangeLock) {
+            State previousState = this.state.get();
+            this.state.set(newState);
+            if (previousState.id != STATE_CLOSED) {
+                // resetting a circuit breaker that is already closed is a noop
+                // and doesn't notify observers; otherwise, observers are notified
+                // so that `reset()` is visible to them just like any other transition
+                notifyStateObservers(CircuitBreakerEvents.StateTransition.TO_CLOSED);
+            }
+        }
     }
 }

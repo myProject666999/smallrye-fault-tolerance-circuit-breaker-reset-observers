@@ -69,7 +69,6 @@ import io.smallrye.faulttolerance.core.async.ThreadOffload;
 import io.smallrye.faulttolerance.core.async.ThreadOffloadEnabled;
 import io.smallrye.faulttolerance.core.bulkhead.Bulkhead;
 import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreaker;
-import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerEvents;
 import io.smallrye.faulttolerance.core.event.loop.EventLoop;
 import io.smallrye.faulttolerance.core.fallback.Fallback;
 import io.smallrye.faulttolerance.core.fallback.FallbackFunction;
@@ -347,11 +346,6 @@ public class FaultToleranceInterceptor {
 
         result.set(InvocationContext.class, invocationContext);
 
-        if (operation.hasCircuitBreaker() && operation.hasCircuitBreakerName()) {
-            result.registerEventHandler(CircuitBreakerEvents.StateTransition.class,
-                    cbMaintenance.stateTransitionEventHandler(operation.getCircuitBreakerName().value()));
-        }
-
         return result;
     }
 
@@ -388,8 +382,9 @@ public class FaultToleranceInterceptor {
                     SystemStopwatch.INSTANCE);
         }
 
+        CircuitBreaker<T> circuitBreaker = null;
         if (operation.hasCircuitBreaker()) {
-            result = new CircuitBreaker<>(result, point.toString(),
+            circuitBreaker = new CircuitBreaker<>(result, point.toString(),
                     createExceptionDecision(operation.getCircuitBreaker().skipOn(), operation.getCircuitBreaker().failOn()),
                     timeInMillis(operation.getCircuitBreaker().delay(), operation.getCircuitBreaker().delayUnit()),
                     operation.getCircuitBreaker().requestVolumeThreshold(),
@@ -397,11 +392,12 @@ public class FaultToleranceInterceptor {
                     operation.getCircuitBreaker().successThreshold(),
                     SystemStopwatch.INSTANCE,
                     timer);
+            result = circuitBreaker;
 
             String cbName = operation.hasCircuitBreakerName()
                     ? operation.getCircuitBreakerName().value()
                     : UUID.randomUUID().toString();
-            cbMaintenance.register(cbName, (CircuitBreaker<?>) result);
+            cbMaintenance.register(cbName, circuitBreaker);
         }
 
         if (operation.hasRetry()) {
@@ -427,7 +423,15 @@ public class FaultToleranceInterceptor {
 
         if (metricsProvider.isEnabled()) {
             MeteredOperation meteredOperation = new CdiMeteredOperationImpl(operation, point, specCompatibility);
-            result = new MetricsCollector<>(result, metricsProvider.create(meteredOperation), meteredOperation);
+            MetricsCollector<T> metricsCollector = new MetricsCollector<>(result, metricsProvider.create(meteredOperation),
+                    meteredOperation);
+            if (circuitBreaker != null) {
+                // the metrics collector observes the circuit breaker directly, so that state changes
+                // that happen outside of any guarded invocation (in particular `reset()`) are also
+                // reflected in the metrics
+                metricsCollector.observeCircuitBreaker(circuitBreaker);
+            }
+            result = metricsCollector;
         }
 
         if (specCompatibility.isOperationTrulyAsynchronous(operation)) {
@@ -466,8 +470,9 @@ public class FaultToleranceInterceptor {
                     SystemStopwatch.INSTANCE);
         }
 
+        CircuitBreaker<java.util.concurrent.Future<T>> circuitBreaker = null;
         if (operation.hasCircuitBreaker()) {
-            result = new CircuitBreaker<>(result, point.toString(),
+            circuitBreaker = new CircuitBreaker<>(result, point.toString(),
                     createExceptionDecision(operation.getCircuitBreaker().skipOn(), operation.getCircuitBreaker().failOn()),
                     timeInMillis(operation.getCircuitBreaker().delay(), operation.getCircuitBreaker().delayUnit()),
                     operation.getCircuitBreaker().requestVolumeThreshold(),
@@ -475,11 +480,12 @@ public class FaultToleranceInterceptor {
                     operation.getCircuitBreaker().successThreshold(),
                     SystemStopwatch.INSTANCE,
                     timer);
+            result = circuitBreaker;
 
             String cbName = operation.hasCircuitBreakerName()
                     ? operation.getCircuitBreakerName().value()
                     : UUID.randomUUID().toString();
-            cbMaintenance.register(cbName, (CircuitBreaker<?>) result);
+            cbMaintenance.register(cbName, circuitBreaker);
         }
 
         if (operation.hasRetry()) {
@@ -505,7 +511,12 @@ public class FaultToleranceInterceptor {
 
         if (metricsProvider.isEnabled()) {
             MeteredOperation meteredOperation = new CdiMeteredOperationImpl(operation, point, specCompatibility);
-            result = new MetricsCollector<>(result, metricsProvider.create(meteredOperation), meteredOperation);
+            MetricsCollector<java.util.concurrent.Future<T>> metricsCollector = new MetricsCollector<>(result,
+                    metricsProvider.create(meteredOperation), meteredOperation);
+            if (circuitBreaker != null) {
+                metricsCollector.observeCircuitBreaker(circuitBreaker);
+            }
+            result = metricsCollector;
         }
 
         result = new FutureExecution<>(result, asyncExecutor);

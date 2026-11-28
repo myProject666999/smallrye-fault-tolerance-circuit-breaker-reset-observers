@@ -7,6 +7,7 @@ import static org.awaitility.Awaitility.await;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import jakarta.inject.Inject;
 
@@ -57,6 +58,47 @@ public class CircuitBreakerMaintenanceTest {
         testCircuitBreaker(() -> {
             cb.reset("hello");
         });
+    }
+
+    @Test
+    public void resetNotifiesStateChangeObservers() throws Exception {
+        AtomicReference<CircuitBreakerState> observed = new AtomicReference<>();
+        cb.onStateChange("hello", observed::set);
+
+        for (int i = 0; i < HelloService.THRESHOLD; i++) {
+            assertThatThrownBy(() -> {
+                helloService.hello(new IOException());
+            }).isExactlyInstanceOf(IOException.class);
+        }
+
+        assertThat(cb.currentState("hello")).isEqualTo(CircuitBreakerState.OPEN);
+        assertThat(observed.get()).isEqualTo(CircuitBreakerState.OPEN);
+
+        cb.reset("hello");
+
+        assertThat(cb.currentState("hello")).isEqualTo(CircuitBreakerState.CLOSED);
+        assertThat(observed.get()).isEqualTo(CircuitBreakerState.CLOSED);
+    }
+
+    @Test
+    public void resetAllNotifiesStateChangeObservers() throws Exception {
+        helloService.toString(); // force bean instantiation, so that the `Guard` is built
+                                 // and its circuit breaker name registered
+
+        AtomicReference<CircuitBreakerState> observed = new AtomicReference<>();
+        cb.onStateChange("another-hello", observed::set);
+
+        for (int i = 0; i < HelloService.THRESHOLD; i++) {
+            assertThatThrownBy(helloService::anotherHello).isExactlyInstanceOf(RuntimeException.class);
+        }
+
+        assertThat(cb.currentState("another-hello")).isEqualTo(CircuitBreakerState.OPEN);
+        assertThat(observed.get()).isEqualTo(CircuitBreakerState.OPEN);
+
+        cb.resetAll();
+
+        assertThat(cb.currentState("another-hello")).isEqualTo(CircuitBreakerState.CLOSED);
+        assertThat(observed.get()).isEqualTo(CircuitBreakerState.CLOSED);
     }
 
     @Test

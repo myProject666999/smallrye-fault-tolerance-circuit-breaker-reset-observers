@@ -1,8 +1,5 @@
 package io.smallrye.faulttolerance.apiimpl;
 
-import java.util.function.Consumer;
-
-import io.smallrye.faulttolerance.api.CircuitBreakerState;
 import io.smallrye.faulttolerance.core.FaultToleranceContext;
 import io.smallrye.faulttolerance.core.bulkhead.BulkheadEvents;
 import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerEvents;
@@ -16,8 +13,6 @@ final class EventHandlers {
     private final Runnable bulkheadOnRejected;
     private final Runnable bulkheadOnFinished;
 
-    private final Consumer<CircuitBreakerEvents.StateTransition> cbMaintenanceEventHandler;
-    private final Consumer<CircuitBreakerState> circuitBreakerOnStateChange;
     private final Runnable circuitBreakerOnSuccess;
     private final Runnable circuitBreakerOnFailure;
     private final Runnable circuitBreakerOnPrevented;
@@ -33,16 +28,12 @@ final class EventHandlers {
     private final Runnable timeoutOnFinished;
 
     EventHandlers(Runnable bulkheadOnAccepted, Runnable bulkheadOnRejected, Runnable bulkheadOnFinished,
-            Consumer<CircuitBreakerEvents.StateTransition> cbMaintenanceEventHandler,
-            Consumer<CircuitBreakerState> circuitBreakerOnStateChange, Runnable circuitBreakerOnSuccess,
-            Runnable circuitBreakerOnFailure, Runnable circuitBreakerOnPrevented, Runnable rateLimitOnPermitted,
-            Runnable rateLimitOnRejected, Runnable retryOnRetry, Runnable retryOnSuccess, Runnable retryOnFailure,
-            Runnable timeoutOnTimeout, Runnable timeoutOnFinished) {
+            Runnable circuitBreakerOnSuccess, Runnable circuitBreakerOnFailure, Runnable circuitBreakerOnPrevented,
+            Runnable rateLimitOnPermitted, Runnable rateLimitOnRejected, Runnable retryOnRetry,
+            Runnable retryOnSuccess, Runnable retryOnFailure, Runnable timeoutOnTimeout, Runnable timeoutOnFinished) {
         this.bulkheadOnAccepted = Callbacks.wrap(bulkheadOnAccepted);
         this.bulkheadOnRejected = Callbacks.wrap(bulkheadOnRejected);
         this.bulkheadOnFinished = Callbacks.wrap(bulkheadOnFinished);
-        this.cbMaintenanceEventHandler = Callbacks.wrap(cbMaintenanceEventHandler);
-        this.circuitBreakerOnStateChange = Callbacks.wrap(circuitBreakerOnStateChange);
         this.circuitBreakerOnSuccess = Callbacks.wrap(circuitBreakerOnSuccess);
         this.circuitBreakerOnFailure = Callbacks.wrap(circuitBreakerOnFailure);
         this.circuitBreakerOnPrevented = Callbacks.wrap(circuitBreakerOnPrevented);
@@ -75,15 +66,6 @@ final class EventHandlers {
             });
         }
 
-        if (cbMaintenanceEventHandler != null) {
-            ctx.registerEventHandler(CircuitBreakerEvents.StateTransition.class, cbMaintenanceEventHandler);
-        }
-        if (circuitBreakerOnStateChange != null) {
-            ctx.registerEventHandler(CircuitBreakerEvents.StateTransition.class, event -> {
-                CircuitBreakerState targetState = event.targetState;
-                circuitBreakerOnStateChange.accept(targetState);
-            });
-        }
         if (circuitBreakerOnSuccess != null || circuitBreakerOnFailure != null || circuitBreakerOnPrevented != null) {
             ctx.registerEventHandler(CircuitBreakerEvents.Finished.class, event -> {
                 switch (event.result) {

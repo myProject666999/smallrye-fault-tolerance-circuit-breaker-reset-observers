@@ -38,7 +38,6 @@ import io.smallrye.faulttolerance.core.async.SyncAsyncSplit;
 import io.smallrye.faulttolerance.core.async.ThreadOffload;
 import io.smallrye.faulttolerance.core.bulkhead.Bulkhead;
 import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreaker;
-import io.smallrye.faulttolerance.core.circuit.breaker.CircuitBreakerEvents;
 import io.smallrye.faulttolerance.core.fallback.Fallback;
 import io.smallrye.faulttolerance.core.fallback.FallbackFunction;
 import io.smallrye.faulttolerance.core.invocation.AsyncSupport;
@@ -59,6 +58,7 @@ import io.smallrye.faulttolerance.core.retry.ThreadSleepDelay;
 import io.smallrye.faulttolerance.core.retry.TimerDelay;
 import io.smallrye.faulttolerance.core.stopwatch.SystemStopwatch;
 import io.smallrye.faulttolerance.core.timeout.Timeout;
+import io.smallrye.faulttolerance.core.util.Callbacks;
 import io.smallrye.faulttolerance.core.util.ExceptionDecision;
 
 public class GuardImpl implements Guard {
@@ -210,17 +210,10 @@ public class GuardImpl implements Guard {
         }
 
         final EventHandlers buildEventHandlers() {
-            Consumer<CircuitBreakerEvents.StateTransition> cbMaintenanceEventHandler = null;
-            if (circuitBreakerBuilder != null && circuitBreakerBuilder.name != null) {
-                cbMaintenanceEventHandler = eagerDependencies.cbMaintenance()
-                        .stateTransitionEventHandler(circuitBreakerBuilder.name);
-            }
             return new EventHandlers(
                     bulkheadBuilder != null ? bulkheadBuilder.onAccepted : null,
                     bulkheadBuilder != null ? bulkheadBuilder.onRejected : null,
                     bulkheadBuilder != null ? bulkheadBuilder.onFinished : null,
-                    cbMaintenanceEventHandler,
-                    circuitBreakerBuilder != null ? circuitBreakerBuilder.onStateChange : null,
                     circuitBreakerBuilder != null ? circuitBreakerBuilder.onSuccess : null,
                     circuitBreakerBuilder != null ? circuitBreakerBuilder.onFailure : null,
                     circuitBreakerBuilder != null ? circuitBreakerBuilder.onPrevented : null,
@@ -270,6 +263,7 @@ public class GuardImpl implements Guard {
                         SystemStopwatch.INSTANCE);
             }
 
+            CircuitBreaker<?> circuitBreaker = null;
             if (lazyDependencies.ftEnabled() && op.hasCircuitBreaker()) {
                 result = new CircuitBreaker<>(result, description,
                         createExceptionDecision(op.getCircuitBreaker().skipOn(), op.getCircuitBreaker().failOn(),
@@ -280,9 +274,17 @@ public class GuardImpl implements Guard {
                         op.getCircuitBreaker().successThreshold(),
                         SystemStopwatch.INSTANCE,
                         lazyDependencies.timer());
+                circuitBreaker = (CircuitBreaker<?>) result;
+
+                if (circuitBreakerBuilder.onStateChange != null) {
+                    // registered as a circuit breaker observer (instead of an event handler
+                    // on the invocation context), so that state changes that happen outside
+                    // of any guarded invocation (in particular `reset()`) are also delivered
+                    Consumer<CircuitBreakerState> callback = Callbacks.wrap(circuitBreakerBuilder.onStateChange);
+                    circuitBreaker.registerStateObserver(event -> callback.accept(event.targetState));
+                }
 
                 if (circuitBreakerBuilder.name != null) {
-                    CircuitBreaker<?> circuitBreaker = (CircuitBreaker<?>) result;
                     eagerDependencies.cbMaintenance().register(circuitBreakerBuilder.name, circuitBreaker);
                 }
             }
@@ -309,7 +311,7 @@ public class GuardImpl implements Guard {
             MetricsProvider metricsProvider = lazyDependencies.metricsProvider();
             if (metricsProvider.isEnabled()) {
                 MeteredOperation defaultOperation = buildMeteredOperation();
-                result = new DelegatingMetricsCollector<>(result, metricsProvider, defaultOperation);
+                result = new DelegatingMetricsCollector<>(result, metricsProvider, defaultOperation, circuitBreaker);
             }
 
             // thread offload is always enabled

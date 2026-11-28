@@ -39,6 +39,9 @@ public class BasicCircuitBreakerMaintenanceImpl implements CircuitBreakerMainten
         if (previous != null) {
             throw new IllegalStateException("Circuit breaker already exists: " + circuitBreakerName);
         }
+        // observe the circuit breaker directly, so that state changes that happen outside
+        // of any guarded invocation (in particular `reset()`) are also delivered
+        circuitBreaker.registerStateObserver(stateTransitionEventHandler(circuitBreakerName));
     }
 
     @Override
